@@ -44,10 +44,10 @@ if str(SRC_DIR) not in sys.path:
 # ─── CONFIGURAÇÕES DO EXPERIMENTO ─────────────────────────────────────────────
 
 ROTAS_DISPONIVEIS = {
-    "BSB -> GIG ": ("BSB", "GIG"), #(Brasília - Rio de Janeiro)
-    "PVH -> BSB ":    ("PVH", "BSB"), #(Porto Velho - Brasília)
-    "BSB -> FLN ":  ("BSB", "FLN"), #(Brasília - Florianópolis)
-    "JPA -> BSB ":    ("JPA", "BSB"), #(João Pessoa - Brasília)
+    "BSB -> MAO ": ("BSB", "MAO"), #(Brasília - Manaus)
+    "BSB -> FOR ": ("BSB", "FOR"), #(Brasília - Fortaleza)
+    "BSB -> POA ": ("BSB", "POA"), #(Brasília - Porto Alegre)
+    
 }
 
 USER_AGENTS = {
@@ -61,18 +61,47 @@ USER_AGENTS = {
         "Chrome/147.0.0.0 Safari/537.36",
 }
 
+USER_AGENT_PADRAO = "Chrome Desktop (padrao)"
+
 MODOS_PRIVACIDADE = [
-    "Sem cookies (perfil limpo)",
-    "Normal (com cookies)",
-    "Incognito",
+    "Sem cookies",
+    "Com cookies",
+    "Anônima",
+]
+
+MODOS_VPN = [
+    "Sem VPN/proxy",
+    "VPN Brasil",
+    "VPN Fora do Brasil",
+    "VPN rotativa (Brasil/Fora)",
 ]
 
 COLUNAS_DATASET = [
     "id_coleta", "data_hora_local", "janela_horario",
     "plataforma", "url_consultada", "origem", "destino", "data_voo",
-    "dias_antecedencia", "preco_brl", "hora_saida", "hora_chegada",
+    "dias_antecedencia", "janela_antecedencia_dias",
+    "tipo_viagem", "passageiros_adultos", "passageiros_criancas",
+    "passageiros_bebes", "cabine", "resgate_pontos", "ordenacao_busca",
+    "filtro_rota", "tipo_rota", "numero_escalas", "duracao_voo",
+    "duracao_minutos", "menor_percurso", "total_voos_analisados",
+    "criterio_selecao",
+    "preco_brl", "hora_saida", "hora_chegada",
     "modo_privacidade", "user_agent_label", "captcha_detectado",
     "dia_semana_busca", "experimento_id",
+]
+
+COLUNAS_EXCLUIDAS_SHEETS = [
+    "janela_antecedencia_dias",
+    "tipo_viagem",
+    "passageiros_adultos",
+    "passageiros_criancas",
+    "passageiros_bebes",
+    "resgate_pontos",
+    "ordenacao_busca",
+    "filtro_rota",
+    "criterio_selecao",
+    "user_agent_label",
+    "captcha_detectado",
 ]
 
 app_instance = None
@@ -106,15 +135,62 @@ def carregar_antidetect_config(cfg):
 
 
 def carregar_proxy_config(cfg):
-    enabled = cfg.getboolean("PROXY", "enabled", fallback=False)
-    raw = cfg.get("PROXY", "list", fallback="")
+    return carregar_vpn_config(cfg)[:2]
+
+
+def _parse_proxy_list(raw):
     proxies = []
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         proxies.append(line)
-    return enabled, proxies
+    return proxies
+
+
+def _normalizar_modo_vpn(modo):
+    modo = (modo or "Sem VPN/proxy").strip()
+    aliases = {
+        "sem vpn": "Sem VPN/proxy",
+        "sem proxy": "Sem VPN/proxy",
+        "brasil": "VPN Brasil",
+        "vpn brasil": "VPN Brasil",
+        "fora": "VPN Fora do Brasil",
+        "exterior": "VPN Fora do Brasil",
+        "vpn exterior": "VPN Fora do Brasil",
+        "vpn fora do brasil": "VPN Fora do Brasil",
+        "rotativa": "VPN rotativa (Brasil/Fora)",
+        "rotativo": "VPN rotativa (Brasil/Fora)",
+    }
+    return modo if modo in MODOS_VPN else aliases.get(modo.lower(), "Sem VPN/proxy")
+
+
+def carregar_vpn_config(cfg, modo_vpn=None):
+    modo_cfg = cfg.get("VPN", "modo", fallback="").strip()
+    if modo_vpn is None and not modo_cfg:
+        enabled = cfg.getboolean("PROXY", "enabled", fallback=False)
+        proxies = _parse_proxy_list(cfg.get("PROXY", "list", fallback=""))
+        return enabled, proxies, "Proxy legado" if enabled else "Sem VPN/proxy"
+
+    modo = _normalizar_modo_vpn(modo_vpn or modo_cfg)
+    proxies_brasil = _parse_proxy_list(cfg.get("VPN", "brasil_list", fallback=""))
+    proxies_exterior = _parse_proxy_list(cfg.get("VPN", "exterior_list", fallback=""))
+
+    if modo == "VPN Brasil":
+        return True, proxies_brasil, modo
+    if modo == "VPN Fora do Brasil":
+        return True, proxies_exterior, modo
+    if modo == "VPN rotativa (Brasil/Fora)":
+        return True, proxies_brasil + proxies_exterior, modo
+    return False, [], modo
+
+
+def mascarar_proxy(proxy):
+    if not proxy or "@" not in proxy:
+        return proxy
+    prefix, host = proxy.rsplit("@", 1)
+    scheme = prefix.split("://", 1)[0] + "://" if "://" in prefix else ""
+    return f"{scheme}***@{host}"
 
 
 def salvar_html_bruto(driver, plataforma, experimento_id):
@@ -175,7 +251,7 @@ def montar_registro_sem_dados(plataforma, origem, destino, data_voo_str,
         origem=origem,
         destino=destino,
         data_voo_str=data_voo_str,
-        antecedencia=(data_voo_dt - agora).days,
+        antecedencia=(data_voo_dt.date() - agora.date()).days,
         preco_num=None,
         hora_saida="N/D",
         hora_chegada="N/D",
@@ -201,45 +277,67 @@ def salvar_config(cfg):
 
 # ─── SELENIUM ──────────────────────────────────────────────────────────────────
 
-def criar_driver(modo_privacidade="Sem cookies (perfil limpo)", headless=False,
+def criar_driver(modo_privacidade="Sem cookies", headless=False,
                  user_agent_label=None, proxy=None):
     options = webdriver.ChromeOptions()
+    options.page_load_strategy = "eager"
     options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
     perfil_temp = None
+    
+    # ─── INJEÇÃO AUTOMÁTICA DA EXTENSÃO 1VPN ────────────────────────
+    caminho_vpn = Path(__file__).parent.parent / "extensoes" / "1vpn.crx"
+    if caminho_vpn.exists():
+        options.add_extension(str(caminho_vpn))
+    # ─────────────────────────────────────────────────────────────────
 
     ua = USER_AGENTS.get(user_agent_label or "") or next(iter(USER_AGENTS.values()))
     options.add_argument(f"--user-agent={ua}")
 
-    if modo_privacidade == "Incognito":
+    if modo_privacidade == "Anônima":
         options.add_argument("--incognito")
-    elif modo_privacidade == "Normal (com cookies)":
+    elif modo_privacidade == "Com cookies":
         pass
     else:
         perfil_temp = tempfile.mkdtemp(prefix="chrome_profile_tcc_")
         options.add_argument(f"--user-data-dir={perfil_temp}")
 
+    # IMPORTANTE: Extensões exigem a renderização da janela para carregar proxies
     if headless:
         options.add_argument("--headless=new")
         options.add_argument("--disable-gpu")
-        options.add_argument("--window-size=1920,1080")
-        options.add_argument("--disable-software-rasterizer")
-
-    if proxy:    
-        options.add_argument(f"--proxy-server={proxy}")
 
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--no-sandbox")
-    options.add_argument("--no-first-run")
-    options.add_argument("--no-default-browser-check")
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
 
     driver = webdriver.Chrome(options=options)
-    driver.set_page_load_timeout(60)
+    driver.set_page_load_timeout(90)
     driver.set_script_timeout(15)
+    
     if perfil_temp:
         driver._perfil_temp_tcc = perfil_temp
+
+    # ─── CONTROLE AUTOMÁTICO DA ABA DA 1VPN ──────────────────────────
+    try:
+        # Aguarda 4 segundos para a extensão carregar e abrir a aba "Conectado"
+        time.sleep(4) 
+        
+        # Sintoniza as abas para fechar a tela da VPN e não atrapalhar o robô
+        abas = driver.window_handles
+        for aba in abas:
+            driver.switch_to.window(aba)
+            if "akcocjjpkmlniicdeemdceejlmoabhg" in driver.current_url:
+                time.sleep(1) # Garante que o túnel firmou
+                driver.close() # Fecha a aba da VPN sozinha
+                break
+        
+        # Devolve o foco do Selenium para a aba principal de raspagem
+        driver.switch_to.window(driver.window_handles[0])
+    except Exception as e:
+        print(f"[Aviso VPN] Falha ao gerenciar aba da extensão: {e}")
+    # ─────────────────────────────────────────────────────────────────
     try:
         driver.execute_cdp_cmd("Network.enable", {})
     except Exception:
@@ -259,32 +357,37 @@ def executar_experimento_thread(app_ctrl, config):
     origem, destino = ROTAS_DISPONIVEIS[rota_label]
     plataforma     = config["plataforma"]
     data_voo_str    = config["data_voo_str"]
-    ua_label        = config["user_agent_label"]
+    ua_label        = config.get("user_agent_label", USER_AGENT_PADRAO)
     modo_priv       = config["modo_privacidade"]
+    modo_vpn        = config.get("modo_vpn")
     exp_id          = config["experimento_id"]
     repeticoes      = int(config.get("repeticoes", 3))
     headless        = config.get("headless", False)
 
     cfg = carregar_config()
     antidetect = carregar_antidetect_config(cfg)
-    proxy_enabled, proxy_list = carregar_proxy_config(cfg)
+    proxy_enabled, proxy_list, proxy_label = carregar_vpn_config(cfg, modo_vpn)
     proxy = None
     if proxy_enabled:
         if proxy_list:
             proxy = random.choice(proxy_list)
-            app_ctrl.log_info(f"Proxy selecionado: {proxy}")
+            app_ctrl.log_info(
+                f"VPN/proxy selecionado ({proxy_label}): {mascarar_proxy(proxy)}"
+            )
         else:
-            app_ctrl.log_warn("Proxy habilitado, mas lista vazia.")
+            app_ctrl.log_warn(f"{proxy_label} habilitado, mas lista vazia.")
 
     app_ctrl.log("-" * 55, "neutro")
     app_ctrl.log_info(f"EXPERIMENTO {exp_id}  |  {rota_label}")
     app_ctrl.log_info(
         f"Plataforma: {plataforma}  |  Data voo: {data_voo_str}  |  Reps: {repeticoes}")
-    app_ctrl.log_info(f"UA: {ua_label}  |  Privacidade: {modo_priv}")
+    app_ctrl.log_info(f"UA: {ua_label}  |  Privacidade: {modo_priv}  |  VPN: {proxy_label}")
     app_ctrl.log("-" * 55, "neutro")
 
     todos_resultados = []
     html_logs = []  
+    ultimo_estado_coleta = ""
+    ultimo_diagnostico_coleta = ""
 
     for rep in range(1, repeticoes + 1):
         if stop_event.is_set():
@@ -293,7 +396,7 @@ def executar_experimento_thread(app_ctrl, config):
 
         app_ctrl.log_info(f"Repeticao {rep}/{repeticoes}...")
         resultados = []
-        max_tentativas_driver = 2
+        max_tentativas_driver = int(config.get("tentativas_driver", 3))
 
         for tentativa_driver in range(1, max_tentativas_driver + 1):
             driver = None
@@ -308,13 +411,13 @@ def executar_experimento_thread(app_ctrl, config):
 
                 modo_priv_driver = modo_priv
                 if (
-                    modo_priv == "Sem cookies (perfil limpo)"
+                    modo_priv == "Sem cookies"
                     and tentativa_driver > 1
                 ):
-                    modo_priv_driver = "Incognito"
+                    modo_priv_driver = "Anônima"
                     app_ctrl.log_warn(
                         "Perfil limpo nao retornou preco; tentando fallback em "
-                        "Incognito, que era o comportamento anterior desse modo."
+                        "Anônima, que era o comportamento anterior desse modo."
                     )
 
                 driver = criar_driver(
@@ -349,6 +452,16 @@ def executar_experimento_thread(app_ctrl, config):
                 else:
                     app_ctrl.log_warn(f"Plataforma '{plataforma}' desconhecida.")
                     resultados = []
+
+                estado_latam = getattr(driver, "_latam_estado_coleta", "")
+                motivo_latam = getattr(driver, "_latam_ultimo_motivo", "")
+                if estado_latam:
+                    ultimo_estado_coleta = estado_latam
+                if motivo_latam:
+                    ultimo_diagnostico_coleta = motivo_latam
+                if not resultados and estado_latam:
+                    resumo = f" | {motivo_latam}" if motivo_latam else ""
+                    app_ctrl.log_warn(f"Estado da coleta LATAM: {estado_latam}{resumo}")
 
                 if not resultados and antidetect["screenshot"]:
                     salvar_screenshot(
@@ -406,21 +519,30 @@ def executar_experimento_thread(app_ctrl, config):
             sleep_interrompivel(espera, espera, enabled=antidetect["humanize"], should_stop=stop_event.is_set)
 
     if not todos_resultados and config.get("registrar_sem_dados", False):
-        todos_resultados.append(
-            montar_registro_sem_dados(
-                plataforma,
-                origem,
-                destino,
-                data_voo_str,
-                modo_priv,
-                ua_label,
-                exp_id,
+        if ultimo_estado_coleta == "sem_voos":
+            todos_resultados.append(
+                montar_registro_sem_dados(
+                    plataforma,
+                    origem,
+                    destino,
+                    data_voo_str,
+                    modo_priv,
+                    ua_label,
+                    exp_id,
+                )
             )
-        )
-        app_ctrl.log_warn(
-            "Nenhum preco encontrado; registrando linha sem dados para manter "
-            "a combinacao rota/janela no dataset."
-        )
+            app_ctrl.log_warn(
+                "LATAM indicou indisponibilidade de voos; registrando linha "
+                "sem dados para manter a combinacao rota/janela no dataset."
+            )
+        else:
+            motivo = ultimo_diagnostico_coleta or "sem diagnostico detalhado"
+            app_ctrl.log_warn(
+                "Nenhum preco foi coletado, mas o diagnostico final indica "
+                f"falha temporaria/tecnica ({ultimo_estado_coleta or 'desconhecido'}). "
+                "A linha N/D nao sera enviada para evitar contaminar a planilha. "
+                f"Motivo: {motivo}"
+            )
 
     if todos_resultados:
         salvar_e_enviar(app_ctrl, todos_resultados, exp_id, html_logs=html_logs)
@@ -623,12 +745,14 @@ def enviar_google_sheets(app_ctrl, df, arquivo_credenciais, id_planilha, nome_ab
             aba = sheet.worksheet(nome_aba)
         except gspread.exceptions.WorksheetNotFound:
             aba = sheet.add_worksheet(
-                title=nome_aba, rows=5000, cols=len(COLUNAS_DATASET)
+                title=nome_aba,
+                rows=5000,
+                cols=len(COLUNAS_DATASET) - len(COLUNAS_EXCLUIDAS_SHEETS),
             )
             app_ctrl.log_info(f"[GSheets] Aba '{nome_aba}' criada.")
 
         # Prepara o dataframe para envio
-        df_envio = df.copy()
+        df_envio = df.drop(columns=COLUNAS_EXCLUIDAS_SHEETS, errors="ignore").copy()
         for col in df_envio.select_dtypes(
             include=["datetime64[ns]", "datetime"]
         ).columns:
@@ -636,6 +760,7 @@ def enviar_google_sheets(app_ctrl, df, arquivo_credenciais, id_planilha, nome_ab
         df_envio = df_envio.fillna("")
 
         novas_linhas = df_envio.values.tolist()
+        cabecalho_dataset = df_envio.columns.tolist()
 
         # ── LÓGICA DE APPEND ──────────────────────────────────────────────────
         dados_existentes = aba.get_all_values()
@@ -643,13 +768,29 @@ def enviar_google_sheets(app_ctrl, df, arquivo_credenciais, id_planilha, nome_ab
         if not dados_existentes:
             aba.update(
                 range_name="A1",
-                values=[df_envio.columns.tolist()] + novas_linhas,
+                values=[cabecalho_dataset] + novas_linhas,
             )
             app_ctrl.log_ok(
                 f"[GSheets] Aba '{nome_aba}' inicializada com "
                 f"{len(novas_linhas)} linha(s) + cabeçalho."
             )
         else:
+            cabecalho_atual = dados_existentes[0] if dados_existentes else []
+            precisa_atualizar_cabecalho = (
+                cabecalho_atual[:len(cabecalho_dataset)] != cabecalho_dataset
+                or any(col in cabecalho_atual for col in COLUNAS_EXCLUIDAS_SHEETS)
+            )
+            if precisa_atualizar_cabecalho:
+                colunas_extras = max(0, len(cabecalho_atual) - len(cabecalho_dataset))
+                aba.update(
+                    range_name="A1",
+                    values=[cabecalho_dataset + ([""] * colunas_extras)],
+                )
+                app_ctrl.log_info(
+                    f"[GSheets] Cabecalho da aba '{nome_aba}' atualizado "
+                    "para o layout atual do dataset."
+                )
+
             proxima_linha = len(dados_existentes) + 1
             aba.update(
                 range_name=f"A{proxima_linha}",
@@ -964,6 +1105,7 @@ class ExperimentoPage(ttk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller = controller
+        cfg = carregar_config()
 
         ttk.Label(self, text="Coleta Manual de Passagens",
                   font=("Segoe UI", 15, "bold"), foreground="#1A3A5C").pack(pady=(20, 14))
@@ -1006,29 +1148,25 @@ class ExperimentoPage(ttk.Frame):
         btn_nenhuma = ttk.Button(rotas_frame, text="Nenhuma", width=8, command=self._selecionar_nenhuma_rota)
         btn_nenhuma.pack(side="left", padx=(0, 5))
 
-        ttk.Label(form, text="Plataforma:").grid(row=2, column=0, sticky="w", pady=5, padx=(0, 10))
-        ttk.Label(form, text="LATAM (fixo)", font=("Segoe UI", 10, "bold")).grid(row=2, column=1, sticky="w", pady=5)
-
         # Calendário
-        ttk.Label(form, text="Data do Voo:").grid(row=3, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Data do Voo:").grid(row=2, column=0, sticky="w", pady=5, padx=(0, 10))
         self.calendario = DateEntry(
             form, background="darkblue", foreground="white", borderwidth=2,
             date_pattern="dd/mm/yyyy", locale="pt_BR", mindate=datetime.now()
         )
-        self.calendario.grid(row=3, column=1, sticky="ew", pady=5)
+        self.calendario.grid(row=2, column=1, sticky="ew", pady=5)
 
-        ua_keys = list(USER_AGENTS.keys())
-        ua_default = ua_keys[0] if ua_keys else ""
-        self.ua_var   = lbl_combo(4, "User-Agent:", ua_keys, ua_default)
-        self.priv_var = lbl_combo(5, "Modo de Privacidade:", MODOS_PRIVACIDADE, "Sem cookies (perfil limpo)")
+        self.priv_var = lbl_combo(3, "Modo de Privacidade:", MODOS_PRIVACIDADE, "Sem cookies")
+        vpn_default = _normalizar_modo_vpn(cfg.get("VPN", "modo", fallback="Sem VPN/proxy"))
+        self.vpn_var = lbl_combo(6, "VPN/proxy:", MODOS_VPN, vpn_default)
 
-        ttk.Label(form, text="Repetições (min. 1):").grid(row=6, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Repetições (min. 1):").grid(row=4, column=0, sticky="w", pady=5, padx=(0, 10))
         self.rep_var = tk.IntVar(value=3)
-        ttk.Spinbox(form, from_=3, to=10, textvariable=self.rep_var, font=("Segoe UI", 10)).grid(row=6, column=1, sticky="ew", pady=5)
+        ttk.Spinbox(form, from_=3, to=10, textvariable=self.rep_var, font=("Segoe UI", 10)).grid(row=4, column=1, sticky="ew", pady=5)
 
-        ttk.Label(form, text="Modo Headless (sem janela):").grid(row=7, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Label(form, text="Modo Headless (sem janela):").grid(row=5, column=0, sticky="w", pady=5, padx=(0, 10))
         self.headless_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(form, variable=self.headless_var).grid(row=7, column=1, sticky="w", pady=5)
+        ttk.Checkbutton(form, variable=self.headless_var).grid(row=5, column=1, sticky="w", pady=5)
 
         btn_row = ttk.Frame(self)
         btn_row.pack(pady=16, padx=30, fill="x")
@@ -1068,7 +1206,8 @@ class ExperimentoPage(ttk.Frame):
                     break
                 base_config = {
                     "rota_label": rota_label, "data_voo_str": data_voo,
-                    "modo_privacidade": self.priv_var.get(), "user_agent_label": self.ua_var.get(),
+                    "modo_privacidade": self.priv_var.get(), "user_agent_label": USER_AGENT_PADRAO,
+                    "modo_vpn": self.vpn_var.get(),
                     "experimento_id": f"{self.exp_id_var.get().strip()}_R{idx}",
                     "repeticoes": self.rep_var.get(), "headless": self.headless_var.get(),
                     "show_dialogs": False,
@@ -1097,6 +1236,7 @@ class AgendadorPage(ttk.Frame):
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.controller = controller
+        cfg = carregar_config()
 
         ttk.Label(self, text="Agendador de Alta Frequência",
                   font=("Segoe UI", 15, "bold"), foreground="#1A3A5C").pack(pady=(20, 14))
@@ -1149,24 +1289,15 @@ class AgendadorPage(ttk.Frame):
         ttk.Button(rotas_frame, text="Todas", width=6, command=self._selecionar_todas_rotas_scheduler).pack(side="left", padx=(8, 5))
         ttk.Button(rotas_frame, text="Nenhuma", width=8, command=self._selecionar_nenhuma_rota_scheduler).pack(side="left", padx=(0, 5))
 
-        ttk.Label(cfg_frame, text="Plataforma:").grid(row=3, column=0, sticky="w", pady=6, padx=(0, 10))
-        ttk.Label(cfg_frame, text="LATAM (fixo)", font=("Segoe UI", 10, "bold")).grid(row=3, column=1, sticky="w", pady=6)
-
-        ttk.Label(cfg_frame, text="User-Agent:").grid(row=4, column=0, sticky="w", pady=6, padx=(0, 10))
-        self.ua_var = tk.StringVar(value="Chrome Desktop (padrao)")
-        ttk.Combobox(
-            cfg_frame, textvariable=self.ua_var, values=list(USER_AGENTS.keys()), state="readonly"
-        ).grid(row=4, column=1, columnspan=3, sticky="ew", pady=6)
-
-        ttk.Label(cfg_frame, text="Modo Privacidade:").grid(row=5, column=0, sticky="w", pady=6, padx=(0, 10))
-        self.priv_var = tk.StringVar(value="Sem cookies (perfil limpo)")
+        ttk.Label(cfg_frame, text="Modo Privacidade:").grid(row=3, column=0, sticky="w", pady=6, padx=(0, 10))
+        self.priv_var = tk.StringVar(value="Sem cookies")
         ttk.Combobox(
             cfg_frame, textvariable=self.priv_var, values=MODOS_PRIVACIDADE, state="readonly"
-        ).grid(row=5, column=1, columnspan=3, sticky="ew", pady=6)
+        ).grid(row=3, column=1, columnspan=3, sticky="ew", pady=6)
 
-        ttk.Label(cfg_frame, text="Janelas (Antecedencia):").grid(row=6, column=0, sticky="w", pady=6, padx=(0, 10))
+        ttk.Label(cfg_frame, text="Janelas (Antecedencia):").grid(row=4, column=0, sticky="w", pady=6, padx=(0, 10))
         janelas_frame = ttk.Frame(cfg_frame)
-        janelas_frame.grid(row=6, column=1, columnspan=3, sticky="ew", pady=6)
+        janelas_frame.grid(row=4, column=1, columnspan=3, sticky="ew", pady=6)
 
         self.janelas_vars = {}
         for dias in [7, 15, 30, 90]:
@@ -1174,13 +1305,20 @@ class AgendadorPage(ttk.Frame):
             self.janelas_vars[dias] = var
             ttk.Checkbutton(janelas_frame, text=f"{dias} dias", variable=var).pack(side="left", padx=(0, 15), pady=2)
 
-        ttk.Label(cfg_frame, text="Experimento ID:").grid(row=7, column=0, sticky="w", pady=6, padx=(0, 10))
+        ttk.Label(cfg_frame, text="Experimento ID:").grid(row=5, column=0, sticky="w", pady=6, padx=(0, 10))
         self.exp_var = tk.StringVar(value="SCHED-01")
-        ttk.Entry(cfg_frame, textvariable=self.exp_var, font=("Segoe UI", 10)).grid(row=7, column=1, columnspan=3, sticky="ew", pady=6)
+        ttk.Entry(cfg_frame, textvariable=self.exp_var, font=("Segoe UI", 10)).grid(row=5, column=1, columnspan=3, sticky="ew", pady=6)
 
-        ttk.Label(cfg_frame, text="Modo Headless (sem janela):").grid(row=8, column=0, sticky="w", pady=6, padx=(0, 10))
+        ttk.Label(cfg_frame, text="Modo Headless (sem janela):").grid(row=6, column=0, sticky="w", pady=6, padx=(0, 10))
         self.headless_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(cfg_frame, variable=self.headless_var).grid(row=8, column=1, sticky="w", pady=6)
+        ttk.Checkbutton(cfg_frame, variable=self.headless_var).grid(row=6, column=1, sticky="w", pady=6)
+
+        ttk.Label(cfg_frame, text="VPN/proxy:").grid(row=7, column=0, sticky="w", pady=6, padx=(0, 10))
+        vpn_default = _normalizar_modo_vpn(cfg.get("VPN", "modo", fallback="Sem VPN/proxy"))
+        self.vpn_var = tk.StringVar(value=vpn_default)
+        ttk.Combobox(
+            cfg_frame, textvariable=self.vpn_var, values=MODOS_VPN, state="readonly"
+        ).grid(row=7, column=1, columnspan=3, sticky="ew", pady=6)
 
         self.next_run_label = ttk.Label(self, text="", font=("Segoe UI", 9, "italic"), foreground="#7F8C8D")
         self.next_run_label.pack(pady=(8, 0))
@@ -1232,8 +1370,9 @@ class AgendadorPage(ttk.Frame):
             "rotas":            rotas_selecionadas,
             "plataformas":      plataformas,
             "janelas_dias":     janelas_selecionadas,
-            "user_agent_label": self.ua_var.get(),
+            "user_agent_label": USER_AGENT_PADRAO,
             "modo_privacidade": self.priv_var.get(),
+            "modo_vpn":          self.vpn_var.get(),
             "experimento_id":   self.exp_var.get().strip() or "AGEND-01",
             "repeticoes":       1,
             "headless":         self.headless_var.get(),
@@ -1404,30 +1543,48 @@ class ConfigPage(ttk.Frame):
                         text="Screenshot automatico em caso de erro",
                         variable=self.screenshot_var).pack(anchor="w", pady=2)
 
-        # Proxies
-        proxy_frame = ttk.LabelFrame(
-            self, text="Proxies (opcional)", padding="14 10 14 10"
+        # VPN / Proxies
+        vpn_frame = ttk.LabelFrame(
+            self, text="VPN / Proxies por localizacao", padding="14 10 14 10"
         )
-        proxy_frame.pack(padx=30, pady=(0, 10), fill="x")
+        vpn_frame.pack(padx=30, pady=(0, 10), fill="x")
 
-        self.proxy_enabled = tk.BooleanVar(
-            value=cfg.getboolean("PROXY", "enabled", fallback=False)
+        ttk.Label(vpn_frame, text="Modo padrao:").pack(anchor="w")
+        self.vpn_mode_var = tk.StringVar(
+            value=_normalizar_modo_vpn(cfg.get("VPN", "modo", fallback="Sem VPN/proxy"))
         )
-        ttk.Checkbutton(proxy_frame, text="Habilitar proxies rotativos",
-                        variable=self.proxy_enabled).pack(anchor="w", pady=(0, 4))
+        ttk.Combobox(
+            vpn_frame,
+            textvariable=self.vpn_mode_var,
+            values=MODOS_VPN,
+            state="readonly",
+        ).pack(fill="x", pady=(2, 6))
 
-        ttk.Label(proxy_frame, text="Lista (host:porta — um por linha):",
+        ttk.Label(vpn_frame, text="VPN Brasil / proxies BR (um por linha):",
                   font=("Segoe UI", 9)).pack(anchor="w")
-        self.proxy_list = tk.Text(
-            proxy_frame, height=3, font=("Consolas", 9),
+        self.vpn_brasil_list = tk.Text(
+            vpn_frame, height=3, font=("Consolas", 9),
             bg="white", relief=tk.FLAT, bd=1,
         )
-        self.proxy_list.pack(fill="x", pady=4)
-        proxy_default = cfg.get("PROXY", "list", fallback="").strip()
-        if proxy_default:
-            self.proxy_list.insert("1.0", proxy_default)
-        else:
-            self.proxy_list.insert("1.0", "# Ex: 192.168.1.1:8080\n# user:pass@host:porta")
+        self.vpn_brasil_list.pack(fill="x", pady=4)
+        vpn_brasil_default = cfg.get("VPN", "brasil_list", fallback="").strip()
+        self.vpn_brasil_list.insert(
+            "1.0",
+            vpn_brasil_default or "# Ex: http://host-br:porta\n# socks5://host-br:porta",
+        )
+
+        ttk.Label(vpn_frame, text="VPN fora do Brasil / proxies exterior (um por linha):",
+                  font=("Segoe UI", 9)).pack(anchor="w")
+        self.vpn_exterior_list = tk.Text(
+            vpn_frame, height=3, font=("Consolas", 9),
+            bg="white", relief=tk.FLAT, bd=1,
+        )
+        self.vpn_exterior_list.pack(fill="x", pady=4)
+        vpn_exterior_default = cfg.get("VPN", "exterior_list", fallback="").strip()
+        self.vpn_exterior_list.insert(
+            "1.0",
+            vpn_exterior_default or "# Ex: http://host-us:porta\n# socks5://host-us:porta",
+        )
 
         ttk.Button(self, text="Salvar Configuracoes",
                    style="C.Blue.TButton",
@@ -1458,10 +1615,11 @@ class ConfigPage(ttk.Frame):
         cfg["ANTIDETECT"]["save_html"]  = str(self.save_html_var.get())
         cfg["ANTIDETECT"]["screenshot"] = str(self.screenshot_var.get())
 
-        if not cfg.has_section("PROXY"):
-            cfg.add_section("PROXY")
-        cfg["PROXY"]["enabled"] = str(self.proxy_enabled.get())
-        cfg["PROXY"]["list"]    = self.proxy_list.get("1.0", tk.END).strip()
+        if not cfg.has_section("VPN"):
+            cfg.add_section("VPN")
+        cfg["VPN"]["modo"]          = self.vpn_mode_var.get()
+        cfg["VPN"]["brasil_list"]   = self.vpn_brasil_list.get("1.0", tk.END).strip()
+        cfg["VPN"]["exterior_list"] = self.vpn_exterior_list.get("1.0", tk.END).strip()
 
         salvar_config(cfg)
         self.controller.log_ok("Configuracoes salvas com sucesso.")

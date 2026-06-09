@@ -6,6 +6,7 @@ from datetime import datetime
 from selenium.common.exceptions import (
     InvalidSessionIdException,
     NoSuchWindowException,
+    TimeoutException,
     WebDriverException,
 )
 from selenium.webdriver.common.by import By
@@ -17,8 +18,8 @@ from scrapers_utils import (
     _verificar_cancelamento,
     sleep_interrompivel,
     _normalize_preco_text,
+    limpar_cache_navegador,
 )
-
 
 URL_TEMPLATE = (
     "https://www.latamairlines.com/br/pt/oferta-voos"
@@ -50,9 +51,10 @@ SEL_BLOQUEIO = [
     "[id='cf-challenge-running']",
 ]
 
-MAX_TENTATIVAS_CARREGAMENTO = 4
-TIMEOUT_CARDS_S = 55
-TIMEOUT_SPINNER_S = 20
+MAX_TENTATIVAS_CARREGAMENTO = 5
+TIMEOUT_CARDS_S = 85
+TIMEOUT_SPINNER_S = 30
+TIMEOUT_PAGINA_LENTA_EXTRA_S = 35
 HTML_MINIMO_UTIL = 5000
 
 def _sem_acento(texto):
@@ -142,6 +144,48 @@ def _diagnosticar_estado_pagina(driver):
 
     return snap, "; ".join(motivos)
 
+def _motivo_indica_sem_voos(motivo):
+    return "mensagem de indisponibilidade de voos" in (motivo or "")
+
+def _estado_por_motivo(motivo):
+    texto = (motivo or "").lower()
+    if _motivo_indica_sem_voos(texto) and "pagina lenta da latam" not in texto:
+        return "sem_voos"
+    if "acesso negado" in texto:
+        return "bloqueio"
+    return "carregamento"
+
+def _registrar_estado_coleta(driver, estado, motivo=""):
+    try:
+        driver._latam_estado_coleta = estado
+        driver._latam_ultimo_motivo = motivo
+        driver._latam_falha_transitoria = estado in {
+            "carregamento",
+            "bloqueio",
+            "erro",
+            "erro_selenium",
+            "sem_preco",
+        }
+        driver._latam_sem_voos_confirmado = estado == "sem_voos"
+    except Exception:
+        pass
+
+def _abrir_url_com_tolerancia(driver, url, log_fn, should_stop=None):
+    _verificar_cancelamento(should_stop)
+    try:
+        driver.get(url)
+        return True
+    except TimeoutException:
+        log_fn(
+            "Timeout ao abrir a pagina; interrompendo carregamento e tentando "
+            "aproveitar o conteudo parcial."
+        )
+        try:
+            driver.execute_script("window.stop();")
+        except Exception:
+            pass
+        return False
+
 def _clicar_elemento(driver, elemento, should_stop=None):
     _verificar_cancelamento(should_stop)
     driver.execute_script(
@@ -161,7 +205,7 @@ def _fechar_banner_cookies(driver, log_fn, modo_privacidade, should_stop=None):
     if "configuracoes de cookies" not in snap["texto_sem_acento"]:
         return False
 
-    preferir_rejeitar = modo_privacidade != "Normal (com cookies)"
+    preferir_rejeitar = modo_privacidade != "Com cookies"
     textos_preferidos = (
         ["recusar todos os cookies", "rejeitar todos", "reject all"]
         if preferir_rejeitar
@@ -313,6 +357,72 @@ def _extrair_horarios_por_texto(texto):
             normalizados.append(valor)
     return normalizados
 
+def _formatar_duracao(minutos):
+    if minutos is None:
+        return "N/D"
+    horas = minutos // 60
+    mins = minutos % 60
+    if horas and mins:
+        return f"{horas}h {mins:02d}min"
+    if horas:
+        return f"{horas}h"
+    return f"{mins}min"
+
+def _extrair_duracao_voo(texto):
+    texto_sem = _sem_acento(texto or "").lower()
+    padroes_com_minutos = [
+        r"(?:duracao|tempo total|total)\D{0,50}(\d{1,2})\s*h(?:oras?)?\s*(\d{1,2})\s*m(?:in(?:utos?)?)?",
+        r"\b(\d{1,2})\s*h(?:oras?)?\s*(\d{1,2})\s*m(?:in(?:utos?)?)?\b",
+        r"\b(\d{1,2})h\s*(\d{1,2})m\b",
+    ]
+    padroes_apenas_horas = [
+        r"(?:duracao|tempo total|total)\D{0,50}(\d{1,2})\s*h(?:oras?)?\b",
+        r"\b(\d{1,2})h\b",
+    ]
+
+    candidatos = []
+    for padrao in padroes_com_minutos:
+        for horas, minutos in re.findall(padrao, texto_sem, flags=re.IGNORECASE):
+            total = int(horas) * 60 + int(minutos)
+            if 20 <= total <= 24 * 60:
+                candidatos.append(total)
+
+    if not candidatos:
+        for padrao in padroes_apenas_horas:
+            for horas in re.findall(padrao, texto_sem, flags=re.IGNORECASE):
+                total = int(horas) * 60
+                if 20 <= total <= 24 * 60:
+                    candidatos.append(total)
+
+    if not candidatos:
+        return "N/D", None
+
+    duracao_min = min(candidatos)
+    return _formatar_duracao(duracao_min), duracao_min
+
+def _extrair_rota_escalas(texto):
+    texto_sem = _sem_acento(texto or "").lower()
+    if any(p in texto_sem for p in ["direto", "direct", "nonstop", "sem escala"]):
+        return "Direta", 0
+
+    m = re.search(r"\b(\d+)\s*(?:parada|paradas|escala|escalas|conexao|conexoes)\b", texto_sem)
+    if m:
+        escalas = int(m.group(1))
+        return ("Direta", 0) if escalas == 0 else ("Com escala", escalas)
+
+    if any(p in texto_sem for p in ["parada", "escala", "conexao"]):
+        return "Com escala", 1
+
+    return "N/D", None
+
+def _menor_duracao_cards(cards):
+    duracoes = []
+    for card in cards:
+        _, duracao_min = _extrair_duracao_voo(_texto_card(card))
+        if duracao_min is not None:
+            duracoes.append(duracao_min)
+    return min(duracoes) if duracoes else None
+
 def _extrair_menor_preco_por_texto(cards, log_fn=None):
     precos = []
     for idx, card in enumerate(cards):
@@ -435,6 +545,7 @@ def _buscar_cards_por_preco(driver):
 def _aguardar_cards(driver, log_fn, should_stop=None):
     log_fn(f"Aguardando cards por até {TIMEOUT_CARDS_S}s...")
     fim = time.time() + TIMEOUT_CARDS_S
+    limite_lentidao = None
 
     while time.time() < fim:
         _verificar_cancelamento(should_stop)
@@ -442,8 +553,18 @@ def _aguardar_cards(driver, log_fn, should_stop=None):
         if cards:
             break
         if _pagina_lenta(driver):
-            log_fn("Tela de erro/lentidão da LATAM apareceu durante a espera dos cards.")
-            break
+            if limite_lentidao is None:
+                limite_lentidao = time.time() + TIMEOUT_PAGINA_LENTA_EXTRA_S
+                fim = max(fim, limite_lentidao)
+                log_fn(
+                    "Tela de lentidao da LATAM apareceu; aguardando um pouco "
+                    "mais antes de recarregar."
+                )
+            if time.time() >= limite_lentidao:
+                log_fn("Tela de lentidao persistiu apos espera extra.")
+                break
+            time.sleep(1.2)
+            continue
         time.sleep(0.7)
     else:
         log_fn("Timeout aguardando cards; procurando mesmo assim.")
@@ -458,7 +579,7 @@ def _aguardar_cards(driver, log_fn, should_stop=None):
 
 def scrape_latam(driver, origem, destino, data_voo_str,
                  experimento_id="E0", user_agent_label="Chrome Desktop (padrao)",
-                 modo_privacidade="Sem cookies (perfil limpo)", log_fn=None,
+                 modo_privacidade="Sem cookies", log_fn=None,
                  humanize=True, should_stop=None):
 
     def _log(msg):
@@ -474,11 +595,14 @@ def scrape_latam(driver, origem, destino, data_voo_str,
         destino=destino.upper(),
         data=data_voo_str,
     )
+    _registrar_estado_coleta(driver, "em_andamento", "")
 
     try:
         _verificar_cancelamento(should_stop)
+        limpar_cache_navegador(driver, _log)
         _log(f"Abrindo: {url}")
-        driver.get(url)
+        if not _abrir_url_com_tolerancia(driver, url, _log, should_stop=should_stop):
+            _registrar_estado_coleta(driver, "carregamento", "timeout na abertura inicial")
         sleep_interrompivel(5, 9, enabled=humanize, should_stop=should_stop)
         _fechar_banner_cookies(driver, _log, modo_privacidade, should_stop=should_stop)
 
@@ -486,6 +610,7 @@ def scrape_latam(driver, origem, destino, data_voo_str,
         captcha = _detectar_bloqueio(driver)
         if captcha:
             _log("Bloqueio real detectado!")
+            _registrar_estado_coleta(driver, "bloqueio", "captcha/acesso negado")
 
         if not captcha:
             cards = []
@@ -504,7 +629,18 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                         should_stop=should_stop,
                     )
                     _verificar_cancelamento(should_stop)
-                    driver.get(_url_retry(url, tentativa))
+                    limpar_cache_navegador(driver, _log)
+                    if not _abrir_url_com_tolerancia(
+                        driver,
+                        _url_retry(url, tentativa),
+                        _log,
+                        should_stop=should_stop,
+                    ):
+                        _registrar_estado_coleta(
+                            driver,
+                            "carregamento",
+                            f"timeout na recarga {tentativa}",
+                        )
                     sleep_interrompivel(5, 9, enabled=humanize, should_stop=should_stop)
                     _fechar_banner_cookies(
                         driver,
@@ -517,6 +653,7 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                     captcha = _detectar_bloqueio(driver)
                     if captcha:
                         _log("Bloqueio real detectado após recarregar.")
+                        _registrar_estado_coleta(driver, "bloqueio", "captcha/acesso negado")
                         break
 
                 cards = _aguardar_cards(driver, _log, should_stop=should_stop)
@@ -538,6 +675,7 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                         _log("Tela de erro da LATAM sem botão acionável; tentando nova carga.")
 
                 snap, motivo = _diagnosticar_estado_pagina(driver)
+                _registrar_estado_coleta(driver, _estado_por_motivo(motivo), motivo)
                 _log(
                     f"Sem cards na tentativa {tentativa}: {motivo} | "
                     f"titulo='{snap['titulo']}' | html={snap['html_len']} bytes"
@@ -555,9 +693,10 @@ def scrape_latam(driver, origem, destino, data_voo_str,
 
                 agora = datetime.now()
                 data_voo_dt = datetime.strptime(data_voo_str, "%Y-%m-%d")
-                antecedencia = (data_voo_dt - agora).days
+                antecedencia = (data_voo_dt.date() - agora.date()).days
 
                 menor_preco_info = _extrair_menor_preco_com_fallback(cards, _log)
+                menor_duracao_min = _menor_duracao_cards(cards)
 
                 if menor_preco_info:
                     melhor_card = cards[menor_preco_info["card_index"]]
@@ -565,6 +704,14 @@ def scrape_latam(driver, origem, destino, data_voo_str,
 
                     try:
                         texto_card = _texto_card(melhor_card)
+                        tipo_rota, numero_escalas = _extrair_rota_escalas(texto_card)
+                        duracao_voo, duracao_minutos = _extrair_duracao_voo(texto_card)
+                        if duracao_minutos is None or menor_duracao_min is None:
+                            menor_percurso = "N/D"
+                        else:
+                            menor_percurso = (
+                                "Sim" if duracao_minutos == menor_duracao_min else "Nao"
+                            )
                         hora_saida = _extrair_hora(
                             melhor_card,
                             SEL["hora_saida"],
@@ -597,19 +744,39 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                             user_agent_label=user_agent_label,
                             agora=agora,
                             experimento_id=experimento_id,
-                            captcha_detectado=False
+                            captcha_detectado=False,
+                            janela_antecedencia_dias=antecedencia,
+                            tipo_viagem="Apenas ida",
+                            passageiros_adultos=1,
+                            passageiros_criancas=0,
+                            passageiros_bebes=0,
+                            cabine="Economica",
+                            resgate_pontos=False,
+                            ordenacao_busca="RECOMMENDED",
+                            filtro_rota="Direta ou com escala",
+                            tipo_rota=tipo_rota,
+                            numero_escalas=numero_escalas,
+                            duracao_voo=duracao_voo,
+                            duracao_minutos=duracao_minutos,
+                            menor_percurso=menor_percurso,
+                            total_voos_analisados=menor_preco_info.get("total_precos"),
+                            criterio_selecao="Menor preco",
                         )
 
                         resultados.append(melhor_oferta)
+                        _registrar_estado_coleta(driver, "ok", "")
                         _log(
                             f"OK: LATAM coleta OK: {origem}->{destino} | "
                             f"R$ {preco_num:.2f} | "
+                            f"{tipo_rota} | {duracao_voo} | "
                             f"{menor_preco_info['total_precos']} voos analisados"
                         )
                     except Exception as e:
+                        _registrar_estado_coleta(driver, "erro", f"erro ao processar oferta: {e}")
                         _log(f"Erro ao processar melhor oferta: {e}")
                 else:
                     snap, motivo = _diagnosticar_estado_pagina(driver)
+                    _registrar_estado_coleta(driver, "sem_preco", motivo)
                     _log(
                         f"Aviso: nenhum preço válido encontrado para "
                         f"{origem}->{destino} em {data_voo_str}. "
@@ -618,6 +785,7 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                     )
             else:
                 snap, motivo = _diagnosticar_estado_pagina(driver)
+                _registrar_estado_coleta(driver, _estado_por_motivo(motivo), motivo)
                 _log(
                     f"Nenhum card de voo encontrado para {origem}->{destino}. "
                     f"Diagnóstico final: {motivo} | titulo='{snap['titulo']}' | "
@@ -625,6 +793,7 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                 )
 
     except (InvalidSessionIdException, NoSuchWindowException) as e:
+        _registrar_estado_coleta(driver, "erro_selenium", e.__class__.__name__)
         try:
             driver._sessao_invalida_tcc = True
         except Exception:
@@ -646,16 +815,20 @@ def scrape_latam(driver, origem, destino, data_voo_str,
                 driver._sessao_invalida_tcc = True
             except Exception:
                 pass
+            _registrar_estado_coleta(driver, "erro_selenium", e.__class__.__name__)
             _log(
                 "Chrome perdeu a conexão com o Selenium durante a coleta. "
                 "A rota sera tentada novamente com um navegador novo."
             )
             _log(f"Motivo técnico resumido: {e.__class__.__name__}")
         else:
+            _registrar_estado_coleta(driver, "erro_selenium", str(e)[:200])
             _log(f"Erro geral do Selenium na coleta: {e}")
     except ColetaCancelada:
+        _registrar_estado_coleta(driver, "cancelada", "usuario interrompeu")
         _log("Coleta cancelada pelo usuario.")
     except Exception as e:
+        _registrar_estado_coleta(driver, "erro", str(e)[:200])
         _log(f"Erro geral na coleta: {e}")
         import traceback
         _log(f"Traceback: {traceback.format_exc()}")

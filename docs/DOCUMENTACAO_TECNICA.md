@@ -31,7 +31,7 @@ O projeto foi construído em Python, com separação entre interface gráfica, o
 
 Contém o scraper especializado da LATAM. A função principal é `scrape_latam()`.
 
-Ela monta a URL da LATAM com origem, destino e data do voo, abre a página pelo Selenium, fecha banners de cookies quando possível, identifica bloqueios reais, procura cards de voo, extrai o menor preço válido e retorna registros no padrão do dataset.
+Ela monta a URL da LATAM com origem, destino e data do voo, abre a página pelo Selenium, fecha banners de cookies quando possível, identifica bloqueios reais, procura cards de voo, extrai a oferta de menor preço válido e retorna registros no padrão do dataset.
 
 ### `scrapers_utils.py`
 
@@ -67,9 +67,9 @@ O fluxo principal passa pelas funções de orquestração em `scraper_passagens.
 A função `criar_driver()` configura o Chrome WebDriver com:
 
 - user-agent selecionável;
-- modo `Incognito`;
-- modo `Normal (com cookies)`;
-- modo `Sem cookies (perfil limpo)`, usando um perfil temporário de Chrome;
+- modo `Anônima`;
+- modo `Com cookies`;
+- modo `Sem cookies`, usando um perfil temporário de Chrome;
 - modo headless opcional com janela `1920x1080`;
 - proxy opcional;
 - timeout de carregamento e script;
@@ -106,7 +106,11 @@ O dataset final segue as colunas definidas em `COLUNAS_DATASET`:
 
 ```text
 id_coleta, data_hora_local, janela_horario, plataforma, url_consultada,
-origem, destino, data_voo, dias_antecedencia, preco_brl, hora_saida,
+origem, destino, data_voo, dias_antecedencia, janela_antecedencia_dias,
+tipo_viagem, passageiros_adultos, passageiros_criancas, passageiros_bebes,
+cabine, resgate_pontos, ordenacao_busca, filtro_rota, tipo_rota,
+numero_escalas, duracao_voo, duracao_minutos, menor_percurso,
+total_voos_analisados, criterio_selecao, preco_brl, hora_saida,
 hora_chegada, modo_privacidade, user_agent_label, captcha_detectado,
 dia_semana_busca, experimento_id
 ```
@@ -161,7 +165,7 @@ O controle de parada usa `stop_event`, permitindo encerrar o agendador e também
 - janelas: `[7, 15, 30, 90]`;
 - repetições: `1`;
 - navegador: headless;
-- modo de privacidade: `Sem cookies (perfil limpo)`;
+- modo de privacidade: `Sem cookies`;
 - registro sem dados: habilitado.
 
 O objetivo dessa rotina não é buscar a melhor data de compra, mas registrar o preço observado para uma rota em uma antecedência específica.

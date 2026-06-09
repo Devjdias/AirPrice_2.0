@@ -156,6 +156,25 @@ def destruir_html_log(path, hash_esperado: str = "", log_fn=None) -> bool:
         return False
 
 
+def limpar_cache_navegador(driver, log_fn=None) -> bool:
+    """Limpa o cache HTTP do Chrome sem remover cookies ou dados locais."""
+    if not driver:
+        if log_fn:
+            log_fn("[CACHE] Driver indisponivel; cache nao limpo.")
+        return False
+
+    try:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.clearBrowserCache", {})
+        if log_fn:
+            log_fn("[CACHE] Cache do navegador limpo antes da pesquisa.")
+        return True
+    except Exception as e:
+        if log_fn:
+            log_fn(f"[CACHE] Nao foi possivel limpar o cache: {e}")
+        return False
+
+
 def _classificar_janela(hora):
     if hora < 6:  return "madrugada (00-06h)"
     if hora < 12: return "manha (06-12h)"
@@ -251,7 +270,23 @@ def extrair_menor_preco(cards, seletor_preco, log_fn=None):
 def _montar_registro(plataforma, url, origem, destino, data_voo_str, antecedencia,
                      preco_num, hora_saida, hora_chegada,
                      modo_privacidade, user_agent_label,
-                     agora, experimento_id, captcha_detectado=False):
+                     agora, experimento_id, captcha_detectado=False,
+                     janela_antecedencia_dias=None,
+                     tipo_viagem="Apenas ida",
+                     passageiros_adultos=1,
+                     passageiros_criancas=0,
+                     passageiros_bebes=0,
+                     cabine="Economica",
+                     resgate_pontos=False,
+                     ordenacao_busca="RECOMMENDED",
+                     filtro_rota="Direta ou com escala",
+                     tipo_rota="N/D",
+                     numero_escalas=None,
+                     duracao_voo="N/D",
+                     duracao_minutos=None,
+                     menor_percurso="N/D",
+                     total_voos_analisados=None,
+                     criterio_selecao="Menor preco"):
     """
     Monta o dicionario padrao de um registro de coleta.
     Estrutura alinhada perfeitamente com COLUNAS_DATASET.
@@ -266,6 +301,26 @@ def _montar_registro(plataforma, url, origem, destino, data_voo_str, antecedenci
         "destino":              destino.upper(),
         "data_voo":             data_voo_str,
         "dias_antecedencia":    antecedencia,
+        "janela_antecedencia_dias": (
+            janela_antecedencia_dias
+            if janela_antecedencia_dias is not None
+            else antecedencia
+        ),
+        "tipo_viagem":           tipo_viagem,
+        "passageiros_adultos":   passageiros_adultos,
+        "passageiros_criancas":  passageiros_criancas,
+        "passageiros_bebes":     passageiros_bebes,
+        "cabine":                cabine,
+        "resgate_pontos":        resgate_pontos,
+        "ordenacao_busca":       ordenacao_busca,
+        "filtro_rota":           filtro_rota,
+        "tipo_rota":             tipo_rota,
+        "numero_escalas":        numero_escalas,
+        "duracao_voo":           duracao_voo,
+        "duracao_minutos":       duracao_minutos,
+        "menor_percurso":        menor_percurso,
+        "total_voos_analisados": total_voos_analisados,
+        "criterio_selecao":      criterio_selecao,
         "preco_brl":            preco_num,
         "hora_saida":           hora_saida,
         "hora_chegada":         hora_chegada,

@@ -52,7 +52,7 @@ def main():
         base_config = {
             "data_voo_str": data_voo,
             "user_agent_label": "Chrome Desktop (padrao)",
-            "modo_privacidade": "Sem cookies (perfil limpo)",
+            "modo_privacidade": "Sem cookies",
             "experimento_id": f"EXTRACAO_{janela}D",
             "repeticoes": 1,
             "headless": True,
